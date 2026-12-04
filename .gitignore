@@ -1,2 +1,6 @@
 ﻿.idea
 .vscode
+# local build output
+/site/
+/dist/
+__pycache__/

@@ -1,43 +1,52 @@
-# VPM Package Listing Template
+# rsxdalv's VPM listing
 
-Starter for making your own Package Listings, including automation for building and publishing them.
+Unofficial [VPM](https://vcc.docs.vrchat.com/vpm/repos) listing for the VRChat Creator Companion (VCC).
+It currently mirrors **[AI Game Developer / Unity-MCP](https://github.com/ivanmurzak/unity-mcp)** (`com.ivanmurzak.unity.mcp`).
 
-Once you're all set up, you'll be able to update the `source.json` file, and generate a listing which works in the VPM for delivering updates for all the listed packages.
+## Install (one click)
 
-## ▶ Getting Started
+Open **https://rsxdalv.github.io/vcc-listing/** and press **Add to VRChat Creator Companion**.
+(GitHub strips `vcc://` links from READMEs, so the button lives on that page.)
 
-* Press [![Use This Template](https://user-images.githubusercontent.com/737888/185467681-e5fdb099-d99f-454b-8d9e-0760e5a6e588.png)](https://github.com/vrchat-community/template-package-listing/generate)
-to start a new GitHub project based on this template, and follow the directions there. 
-  * Choose a fitting repository name and description.
-  * Set the visibility to 'Public'. You can also choose 'Private' and change it later.
-  * You don't need to select 'Include all branches.'
-* Edit this project on GitHub in your web browser, or clone it repository locally using Git.
-  * If you're unfamiliar with Git and GitHub, [visit GitHub's documentation](https://docs.github.com/en/get-started/quickstart/
-  
-## Setting up the Automation
+Manual alternative: VCC → *Settings* → *Packages* → *Add Repository* → paste
+`https://rsxdalv.github.io/vcc-listing/index.json`.
 
-You'll need to edit some of the files in this template, starting with [`source.json`](source.json#L4):
-- Fill out general information about your listing, such as the `name`, `id`, `author`, `description`, etc.
-- Make sure to update the "url" field on line 4, replacing "vrchat-community" with your GitHub username, and "template-package-listing" with your repo name. This is the link that will be used to download your listing once it's published by GitHub. For example, the user "thupper" who made a repo called "thupper-listing" would update the url to "https://thupper.github.io/thupper-listing/index.json".
-- Update the "url" within "infoLink" (on line 11) with the url of this new repo you've created.
-- If you'd like to include packages hosted on GitHub, specify them in `githubRepos`.
-- If you'd like to include packages hosted elsewhere as a `.zip` file, specify them in `packages`.
-  - You can safely remove either `githubRepos` or `packages` if you're not using them. 
-- Finally, go to the "Settings" page for your repo, then choose "Pages", and look for the heading "Build and deployment". Change the "Source" dropdown from "Deploy from a branch" to "GitHub Actions".
+Then open a project in VCC, find *AI Game Developer — MCP* under *Manage Project* and add it.
 
-## 📃 Rebuilding the Listing
+## How it works
 
-Whenever you make a change to the `main` branch, or when you trigger it manually, the 'Build Repo Listing' action will make a new index of all the releases available and publish them as a website hosted fore free on GitHub Pages. This listing can be used by the VPM to keep your package up to date, and the generated index page can serve as a simple landing page with info for your package. The URL for your package will be in the format https://username.github.io/repo-name.
+Upstream only publishes a Unity `.tgz` and a `.unitypackage`, which VCC can't consume. A daily GitHub Actions
+workflow therefore:
 
-## 🏠 Customizing the Landing Page
+1. looks at the newest `keepVersions` upstream releases whose tag matches `tagPattern` (see `sources.json`),
+2. downloads the signed upstream `.tgz` (falls back to the tag's source tarball),
+3. re-zips the package folder **unchanged** with `package.json` at the zip root (reproducible zip, SHA-256 recorded),
+4. publishes the zip + a `package.json` as a release of *this* repo (`<package>-<version>`),
+5. regenerates `index.json` and the landing page from this repo's releases and deploys them to GitHub Pages.
 
-The contents of the `Website` directory can be customized to change the appearance of the landing page. Most of the information will be automatically filled in with information from [`source.json`](source.json). Customizing the landing page by hand is not required.
+No third-party build action is used: everything is `scripts/build_listing.py` (standard-library Python) plus
+first-party `actions/*`.
 
-## Technical Stuff
+## One-time setup
 
-You are welcome to make your own changes to the automation process to make it fit your needs, and you can create Pull Requests if you have some changes you think we should adopt. Here's some more info on the included automation:
+- Repo **Settings → Pages → Source: GitHub Actions**.
+- Repo **Settings → Actions → General → Workflow permissions**: allow the workflow to create releases
+  (the workflow requests `contents: write` itself, but an org/repo policy can cap it at read-only).
+- Run the **Build VPM listing** workflow once (*Actions* tab → *Run workflow*) to publish the first versions.
+- GitHub pauses scheduled workflows after 60 days without repo activity; re-enable or push a commit if that happens.
 
-### Build Listing
-[build-listing.yml](.github/workflows/build-listing.yml)
+## Adding another package
 
-This is a composite action which builds a vpm-compatible [Repo Listing](https://vcc.docs.vrchat.com/vpm/repos) based on the items you've added to your `source.json` file. you've created. In order to find all your releases and combine them into a listing, it checks out [another repository](https://github.com/vrchat-community/package-list-action) which has a [Nuke](https://nuke.build/) project which includes the VPM core lib to have access to its types and methods. This project will be expanded to include more functionality in the future - for now, the action just calls its `BuildRepoListing` target, which calls `RebuildHomePage` when it completes. If you wanted to make an action that just rebuilds the home page, you could call that directly instead - just copy the existing call and replace the target names.
+Add an entry to `sources.json` → `sources` (`upstream` repo, `package` name, `path` to the package folder inside the
+repo, `tagPattern`) and push. Local checks:
+
+```bash
+python -I -m unittest discover -s tests
+python scripts/build_listing.py package path/to/package/folder   # builds dist/*.zip locally
+```
+
+## Licensing / disclaimer
+
+Mirrored packages keep their own licenses and notices (Unity-MCP is Apache-2.0 and vendors some PolyForm Shield 1.0.0
+code; see the license files inside the package). This listing is not affiliated with or endorsed by the package
+authors or VRChat.

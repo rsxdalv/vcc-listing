@@ -1,64 +1,59 @@
-name: Build Repo Listing
+name: Build VPM listing
 
-on: 
+on:
   workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * *" # daily: pick up new upstream releases
   push:
-    branches: main
-    paths: source.json
+    branches: [main]
+    paths:
+      - sources.json
+      - scripts/**
+      - .github/workflows/build-listing.yml
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
-  contents: read
+  contents: write # create the mirrored package releases
   pages: write
   id-token: write
-  
-# Allow one concurrent deployment
+
 concurrency:
-  group: "pages"
-  cancel-in-progress: true
-  
-env:
-  listPublishDirectory: Website
-  pathToCi: ci
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  
-  build-listing:
-    name: build-listing
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: python -I -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      
-      - uses: actions/checkout@v3 # check out this repo
-      - uses: actions/checkout@v3 # check out automation repo
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          repository: vrchat-community/package-list-action
-          path: ${{env.pathToCi}}
-          clean: false # otherwise the local repo will no longer be checked out
-          
-      - name: Restore Cache
-        uses: actions/cache@v3
+          python-version: "3.x"
+
+      - name: Mirror new upstream releases
+        run: python scripts/build_listing.py sync
+
+      - name: Build listing
+        run: python scripts/build_listing.py listing --out site
+
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
-          path: |
-            ${{env.pathToCi}}/.nuke/temp
-            ~/.nuget/packages
-          key: ${{ runner.os }}-${{ hashFiles('**/global.json', '**/*.csproj') }}
-          
-      - name: Build Package Version Listing
-        run: ${{env.pathToCi}}/build.cmd BuildMultiPackageListing --root ${{env.pathToCi}} --list-publish-directory $GITHUB_WORKSPACE/${{env.listPublishDirectory}}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
- 
-      - name: Setup Pages
-        uses: actions/configure-pages@v3
-        
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v1
-        with:
-          path: ${{env.listPublishDirectory}}
-          
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v2
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5

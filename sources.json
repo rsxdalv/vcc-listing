@@ -1,0 +1,21 @@
+{
+  "listing": {
+    "name": "rsxdalv's VPM listing",
+    "id": "com.rsxdalv.vpm-listing",
+    "url": "https://rsxdalv.github.io/vcc-listing/index.json",
+    "author": {
+      "name": "rsxdalv",
+      "url": "https://github.com/rsxdalv"
+    },
+    "description": "Unofficial VPM mirror of Unity packages that are not published to a VPM listing by their authors."
+  },
+  "keepVersions": 5,
+  "sources": [
+    {
+      "upstream": "ivanmurzak/unity-mcp",
+      "package": "com.ivanmurzak.unity.mcp",
+      "path": "Unity-MCP-Plugin/Packages/com.ivanmurzak.unity.mcp",
+      "tagPattern": "^\\d+\\.\\d+\\.\\d+$"
+    }
+  ]
+}

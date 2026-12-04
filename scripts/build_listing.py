@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Mirror upstream Unity packages as VPM (VRChat Creator Companion) packages.
+
+For every entry in sources.json:
+  1. list the upstream GitHub releases whose tag matches `tagPattern`,
+  2. for each of the newest `keepVersions` that is not mirrored yet, download the
+     upstream package (signed .tgz asset if present, otherwise the tag's source
+     tarball), repackage it as a zip with package.json at the zip root, and publish
+     it as a release of *this* repository together with a `package.json` asset,
+  3. rebuild index.json + index.html from this repository's releases.
+
+Only the standard library is used. Network access is only needed by `sync`;
+`listing` reads this repository's releases, `package` works on local files.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+API = "https://api.github.com"
+ROOT = Path(__file__).resolve().parent.parent
+FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # reproducible zips -> stable zipSHA256
+
+
+# --------------------------------------------------------------------------- helpers
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def http_get(url: str, accept: str = "application/vnd.github+json") -> bytes:
+    headers = {"Accept": accept, "User-Agent": "vpm-listing-builder"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token and urllib.parse.urlparse(url).hostname in ("api.github.com",):
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read()
+
+
+def api_get_all(path: str, max_pages: int = 5) -> list[dict]:
+    out: list[dict] = []
+    for page in range(1, max_pages + 1):
+        sep = "&" if "?" in path else "?"
+        chunk = json.loads(http_get(f"{API}{path}{sep}per_page=100&page={page}"))
+        out.extend(chunk)
+        if len(chunk) < 100:
+            break
+    return out
+
+
+def version_key(v: str) -> tuple:
+    return tuple(int(p) if p.isdigit() else p for p in re.split(r"[.\-+]", v))
+
+
+def own_tag(package: str, version: str) -> str:
+    return f"{package}-{version}"
+
+
+# --------------------------------------------------------------------------- packaging
+def extract_package(tar_bytes: bytes, dest: Path, subpath: str | None) -> None:
+    """Extract a package folder from a tarball into `dest`.
+
+    `subpath` None  -> UPM tgz layout: everything lives under `package/`.
+    `subpath` given -> GitHub source tarball: `<owner-repo-sha>/<subpath>/...`.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+        names = [m.name for m in tf.getmembers()]
+        if subpath is None:
+            prefix = "package/"
+        else:
+            top = names[0].split("/", 1)[0]
+            prefix = f"{top}/{subpath.strip('/')}/"
+        found = False
+        for m in tf.getmembers():
+            if not m.name.startswith(prefix) or not (m.isfile() or m.isdir()):
+                continue
+            rel = m.name[len(prefix):]
+            if not rel:
+                continue
+            target = (dest / rel).resolve()
+            if dest.resolve() not in target.parents:
+                raise ValueError(f"unsafe path in tarball: {m.name}")
+            found = True
+            if m.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(tf.extractfile(m).read())
+        if not found:
+            raise FileNotFoundError(f"no files under '{prefix}' in tarball")
+
+
+def make_zip(pkg_dir: Path, zip_path: Path) -> str:
+    """Zip `pkg_dir` with package.json at the zip root; return the sha256."""
+    if not (pkg_dir / "package.json").is_file():
+        raise FileNotFoundError(f"{pkg_dir}/package.json missing")
+    files = sorted(p for p in pkg_dir.rglob("*") if p.is_file())
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for f in files:
+            info = zipfile.ZipInfo(f.relative_to(pkg_dir).as_posix(), FIXED_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, f.read_bytes())
+    return hashlib.sha256(zip_path.read_bytes()).hexdigest()
+
+
+def build_version(pkg_dir: Path, out_dir: Path, package: str, expect_version: str | None):
+    """Return (zip_path, package_json_path) for a package folder."""
+    manifest = json.loads((pkg_dir / "package.json").read_text("utf-8"))
+    if manifest.get("name") != package:
+        raise ValueError(f"package.json name {manifest.get('name')!r} != {package!r}")
+    version = manifest["version"]
+    if expect_version and version != expect_version:
+        # The upstream tag and the version inside package.json disagree. Trust
+        # package.json (that is what Unity/VCC will see) but make noise about it.
+        log(f"  warning: tag says {expect_version}, package.json says {version}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = out_dir / f"{package}-{version}.zip"
+    sha = make_zip(pkg_dir, zip_path)
+    # This file is the listing entry for the version (minus `url`, added later).
+    entry = dict(manifest)
+    entry["zipSHA256"] = sha
+    json_path = out_dir / f"{package}-{version}.package.json"
+    json_path.write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    return zip_path, json_path, version
+
+
+# --------------------------------------------------------------------------- sync
+def gh(*args: str) -> str:
+    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
+
+
+def sync(cfg: dict, repo: str, dry_run: bool) -> None:
+    pattern_cache = {}
+    own_releases = api_get_all(f"/repos/{repo}/releases")
+    own_tags = {r["tag_name"] for r in own_releases}
+    for src in cfg["sources"]:
+        pat = pattern_cache.setdefault(src["tagPattern"], re.compile(src["tagPattern"]))
+        upstream = src["upstream"]
+        rels = [r for r in api_get_all(f"/repos/{upstream}/releases")
+                if not r["draft"] and not r["prerelease"] and pat.match(r["tag_name"])]
+        rels.sort(key=lambda r: version_key(r["tag_name"]), reverse=True)
+        wanted = rels[: int(cfg.get("keepVersions", 5))]
+        log(f"{upstream}: {len(rels)} matching releases, mirroring newest {len(wanted)}")
+        for rel in wanted:
+            tag = rel["tag_name"]
+            if own_tag(src["package"], tag) in own_tags:
+                log(f"  {tag}: already mirrored")
+                continue
+            log(f"  {tag}: building")
+            tgz = next((a for a in rel["assets"]
+                        if a["name"].startswith(src["package"] + "-") and a["name"].endswith(".tgz")), None)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                if tgz:
+                    log(f"    using release asset {tgz['name']}")
+                    data = http_get(tgz["browser_download_url"], "application/octet-stream")
+                    extract_package(data, tmp / "pkg", None)
+                else:
+                    log("    no .tgz asset, using source tarball")
+                    data = http_get(rel["tarball_url"], "application/vnd.github+json")
+                    extract_package(data, tmp / "pkg", src["path"])
+                zip_path, json_path, version = build_version(tmp / "pkg", tmp / "out", src["package"], tag)
+                tag_out = own_tag(src["package"], version)
+                if tag_out in own_tags:
+                    log(f"    {tag_out} already mirrored (package.json version differs from tag)")
+                    continue
+                notes = (
+                    f"Unofficial VPM repackage of [{upstream} {tag}]({rel['html_url']}).\n\n"
+                    f"Files are unchanged from the upstream package; they are only re-zipped with "
+                    f"`package.json` at the zip root so the VRChat Creator Companion can install them. "
+                    f"See the license files inside the package."
+                )
+                if dry_run:
+                    log(f"    [dry-run] would publish {tag_out}: {zip_path.name} ({zip_path.stat().st_size} bytes)")
+                    continue
+                gh("release", "create", tag_out, str(zip_path), str(json_path), "--repo", repo,
+                   "--title", f"{src['package']} {version}", "--notes", notes)
+                own_tags.add(tag_out)
+                log(f"    published {tag_out}")
+
+
+# --------------------------------------------------------------------------- listing
+def collect_entries(cfg: dict, repo: str) -> dict[str, dict[str, dict]]:
+    """package name -> version -> listing entry, from this repo's releases."""
+    packages: dict[str, dict[str, dict]] = {}
+    wanted = {s["package"] for s in cfg["sources"]}
+    for rel in api_get_all(f"/repos/{repo}/releases"):
+        if rel["draft"] or rel["prerelease"]:
+            continue
+        assets = {a["name"]: a for a in rel["assets"]}
+        for name, asset in assets.items():
+            if not name.endswith(".package.json"):
+                continue
+            stem = name[: -len(".package.json")]
+            zip_asset = assets.get(stem + ".zip")
+            if not zip_asset:
+                continue
+            entry = json.loads(http_get(asset["browser_download_url"], "application/octet-stream"))
+            if entry.get("name") not in wanted:
+                continue
+            entry["url"] = zip_asset["browser_download_url"]
+            packages.setdefault(entry["name"], {})[entry["version"]] = entry
+    return packages
+
+
+def render_listing(cfg: dict, packages: dict[str, dict[str, dict]]) -> dict:
+    meta = cfg["listing"]
+    out = {
+        "name": meta["name"],
+        "id": meta["id"],
+        "url": meta["url"],
+        "author": meta["author"]["name"],
+        "packages": {},
+    }
+    for name in sorted(packages):
+        versions = packages[name]
+        ordered = {v: versions[v] for v in sorted(versions, key=version_key, reverse=True)}
+        out["packages"][name] = {"versions": ordered}
+    return out
+
+
+def render_page(cfg: dict, listing: dict) -> str:
+    meta = cfg["listing"]
+    esc = html.escape
+    add_link = "vcc://vpm/addRepo?url=" + urllib.parse.quote(meta["url"], safe="")
+    rows = []
+    for name, pkg in listing["packages"].items():
+        latest = next(iter(pkg["versions"].values()))
+        rows.append(
+            f"<li><strong>{esc(latest.get('displayName', name))}</strong> "
+            f"<code>{esc(name)}</code> &middot; latest {esc(latest['version'])}"
+            f"<br><span>{esc(latest.get('description', ''))}</span></li>"
+        )
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(meta['name'])}</title>
+<style>
+:root{{color-scheme:light dark;font-family:system-ui,sans-serif}}
+body{{max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.5}}
+a.btn{{display:inline-block;padding:.7rem 1.2rem;border-radius:.5rem;background:#1f6feb;color:#fff;text-decoration:none;font-weight:600}}
+code,input{{font-family:ui-monospace,monospace}}
+input{{width:100%;padding:.4rem;box-sizing:border-box}}
+li{{margin:.8rem 0}} span{{opacity:.75}}
+</style></head><body>
+<h1>{esc(meta['name'])}</h1>
+<p>{esc(meta.get('description', ''))}</p>
+<p><a class="btn" href="{esc(add_link)}">Add to VRChat Creator Companion</a></p>
+<p>Button not working? In VCC open <em>Settings &rarr; Packages &rarr; Add Repository</em> and paste:</p>
+<input readonly value="{esc(meta['url'])}" onclick="this.select()">
+<h2>Packages</h2>
+<ul>{''.join(rows) or '<li>No versions published yet.</li>'}</ul>
+<p><small>Unofficial mirror. Package contents are unchanged from upstream; see each package's license.</small></p>
+</body></html>
+"""
+
+
+def cmd_listing(cfg: dict, repo: str, out: Path) -> None:
+    packages = collect_entries(cfg, repo)
+    listing = render_listing(cfg, packages)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "index.json").write_text(json.dumps(listing, indent=2, ensure_ascii=False) + "\n", "utf-8")
+    (out / "index.html").write_text(render_page(cfg, listing), "utf-8")
+    (out / ".nojekyll").write_text("")
+    n = sum(len(p["versions"]) for p in listing["packages"].values())
+    log(f"wrote {out}/index.json with {len(listing['packages'])} package(s), {n} version(s)")
+
+
+# --------------------------------------------------------------------------- cli
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", type=Path, default=ROOT / "sources.json")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("sync", help="mirror new upstream releases as releases of this repo")
+    s.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"), help="owner/name of this repo")
+    s.add_argument("--dry-run", action="store_true")
+
+    l = sub.add_parser("listing", help="write index.json + index.html from this repo's releases")
+    l.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
+    l.add_argument("--out", type=Path, default=ROOT / "site")
+
+    p = sub.add_parser("package", help="zip a local package folder (for testing)")
+    p.add_argument("dir", type=Path)
+    p.add_argument("--out", type=Path, default=ROOT / "dist")
+
+    a = ap.parse_args(argv)
+    cfg = json.loads(a.config.read_text("utf-8"))
+    if a.cmd == "package":
+        manifest = json.loads((a.dir / "package.json").read_text("utf-8"))
+        z, j, v = build_version(a.dir, a.out, manifest["name"], None)
+        log(f"{z} ({z.stat().st_size} bytes)\n{j}")
+        return 0
+    if not a.repo:
+        ap.error("--repo (or GITHUB_REPOSITORY) is required")
+    if a.cmd == "sync":
+        sync(cfg, a.repo, a.dry_run)
+    else:
+        cmd_listing(cfg, a.repo, a.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
