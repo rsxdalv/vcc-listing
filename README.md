@@ -27,6 +27,12 @@ workflow therefore:
 No third-party build action is used: everything is `scripts/build_listing.py` (standard-library Python) plus
 first-party `actions/*`.
 
+## Landing page
+
+The page is the official template's `Website/` folder, unchanged apart from the Fluent UI version being pinned.
+`scripts/build_listing.py` fills in its `{{ ... }}` placeholders (a small built-in renderer, no extra tools). Edit
+`Website/styles.css`, swap `Website/banner.png`, or change the name/description/banner in `sources.json` → `listing`.
+
 ## One-time setup
 
 - Repo **Settings → Pages → Source: GitHub Actions**.

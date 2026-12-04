@@ -7,7 +7,12 @@
       "name": "rsxdalv",
       "url": "https://github.com/rsxdalv"
     },
-    "description": "Unofficial VPM mirror of Unity packages that are not published to a VPM listing by their authors."
+    "description": "Unofficial VPM mirror of Unity packages that are not published to a VPM listing by their authors.",
+    "bannerUrl": "banner.png",
+    "infoLink": {
+      "url": "https://github.com/rsxdalv/vcc-listing",
+      "text": "View on GitHub"
+    }
   },
   "keepVersions": 5,
   "sources": [

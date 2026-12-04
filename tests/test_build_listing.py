@@ -107,9 +107,29 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(out["url"], self.cfg["listing"]["url"])
         self.assertEqual(out["author"], "me")
 
-    def test_page_has_one_click_link(self):
-        page = bl.render_page(self.cfg, bl.render_listing(self.cfg, {PKG: {"1.2.3": {**MANIFEST, "url": "u"}}}))
-        self.assertIn("vcc://vpm/addRepo?url=https%3A%2F%2Fx.github.io%2Fr%2Findex.json", page)
+    def test_renderer_subset(self):
+        src = ("A{{~ if x.y; ~}} [{{ x.y }}] {{~ end; ~}}B"
+               "{{ if x.z; x.z; else; \"dflt\"; end; }}"
+               "{{~ for i in items ~}}<{{ i.n }}>{{~ end ~}}")
+        ctx = {"x": {"y": "<&>"}, "items": [{"n": 1}, {"n": 2}]}
+        self.assertEqual(bl.render_template(src, ctx, lambda s: s.upper()), "A[<&>]BDFLT<1><2>")
+        self.assertEqual(bl.render_template(src, {"x": {}, "items": []}, str), "ABdflt")
+
+    def test_site_from_real_website_templates(self):
+        listing = bl.render_listing(self.cfg, {PKG: {"1.2.3": {**MANIFEST, "description": 'He said "hi" </script>',
+                                                              "url": "https://z/p.zip"}}})
+        with tempfile.TemporaryDirectory() as d:
+            bl.build_site(self.cfg, listing, Path(d), bl.ROOT / "Website")
+            page = (Path(d) / "index.html").read_text()
+            js = (Path(d) / "app.js").read_text()
+            self.assertNotIn("{{", page + js)
+            self.assertIn('value="https://x.github.io/r/index.json"', page)
+            self.assertNotIn("template-package-listing/index.json", page)
+            self.assertIn('data-package-id="com.example.pkg"', page)
+            self.assertIn('data-package-url="https://z/p.zip"', page)
+            self.assertIn('const LISTING_URL = "https://x.github.io/r/index.json";', js)
+            self.assertIn('He said \\"hi\\" <\\/script>', js)  # JS-escaped, cannot break out
+            self.assertTrue((Path(d) / "styles.css").is_file())
 
 
 if __name__ == "__main__":

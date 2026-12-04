@@ -235,40 +235,146 @@ def render_listing(cfg: dict, packages: dict[str, dict[str, dict]]) -> dict:
     return out
 
 
-def render_page(cfg: dict, listing: dict) -> str:
+# ---- Scriban-subset renderer: lets us reuse the official template's Website/ files unchanged.
+_TAG = re.compile(r"\{\{(~?)\s*(.*?)\s*(~?)\}\}", re.S)
+
+
+def _tokenize(src: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    pos = 0
+    trim_next = False
+    for m in _TAG.finditer(src):
+        text = src[pos:m.start()]
+        if trim_next:
+            text = text.lstrip()
+        if m.group(1):
+            text = text.rstrip()
+        if text:
+            out.append(("text", text))
+        out.append(("tag", m.group(2).strip().rstrip(";").strip()))
+        trim_next = bool(m.group(3))
+        pos = m.end()
+    tail = src[pos:]
+    out.append(("text", tail.lstrip() if trim_next else tail))
+    return out
+
+
+def _parse(tokens, i=0, stop=False):
+    """-> (nodes, next_index). Nodes: ('text',s) ('expr',s) ('if',cond,body) ('for',var,expr,body)."""
+    nodes = []
+    while i < len(tokens):
+        kind, val = tokens[i]
+        if kind == "text":
+            nodes.append(("text", val))
+        elif val == "end":
+            if stop:
+                return nodes, i
+            raise ValueError("unexpected {{ end }}")
+        elif val.startswith("if ") and ";" in val:
+            nodes.append(("inline_if", val))  # {{ if a; a; else; "b"; end; }}
+        elif val.startswith("if "):
+            body, j = _parse(tokens, i + 1, True)
+            nodes.append(("if", val[3:].strip(), body))
+            i = j
+        elif val.startswith("for "):
+            m = re.match(r"for\s+(\w+)\s+in\s+([\w.]+)$", val)
+            body, j = _parse(tokens, i + 1, True)
+            nodes.append(("for", m.group(1), m.group(2), body))
+            i = j
+        else:
+            nodes.append(("expr", val))
+        i += 1
+    return nodes, i
+
+
+def _lookup(path: str, ctx: dict):
+    if len(path) >= 2 and path[0] == path[-1] == '"':
+        return path[1:-1]
+    cur = ctx
+    for part in path.split("."):
+        cur = cur.get(part) if isinstance(cur, dict) else None
+        if cur is None:
+            return None
+    return cur
+
+
+def _render(nodes, ctx: dict, esc) -> str:
+    out = []
+    for n in nodes:
+        if n[0] == "text":
+            out.append(n[1])
+        elif n[0] == "expr":
+            v = _lookup(n[1], ctx)
+            out.append("" if v is None else esc(str(v)))
+        elif n[0] == "inline_if":
+            parts = [p.strip() for p in n[1].split(";") if p.strip()]
+            cond, then = parts[0][3:].strip(), parts[1]
+            other = parts[3] if len(parts) > 4 and parts[2] == "else" else None
+            pick = then if _lookup(cond, ctx) else other
+            v = _lookup(pick, ctx) if pick else None
+            out.append("" if v is None else esc(str(v)))
+        elif n[0] == "if":
+            if _lookup(n[1], ctx):
+                out.append(_render(n[2], ctx, esc))
+        elif n[0] == "for":
+            for item in _lookup(n[2], ctx) or []:
+                out.append(_render(n[3], {**ctx, n[1]: item}, esc))
+    return "".join(out)
+
+
+def render_template(src: str, ctx: dict, esc) -> str:
+    nodes, _ = _parse(_tokenize(src))
+    return _render(nodes, ctx, esc)
+
+
+def _js_escape(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)[1:-1].replace("</", "<\\/")
+
+
+def template_context(cfg: dict, listing: dict) -> dict:
     meta = cfg["listing"]
-    esc = html.escape
-    add_link = "vcc://vpm/addRepo?url=" + urllib.parse.quote(meta["url"], safe="")
-    rows = []
+    base = meta["url"].rsplit("/", 1)[0] + "/"
+    banner = meta.get("bannerUrl")
+    info = meta.get("infoLink") or {}
+    pkgs = []
     for name, pkg in listing["packages"].items():
-        latest = next(iter(pkg["versions"].values()))
-        rows.append(
-            f"<li><strong>{esc(latest.get('displayName', name))}</strong> "
-            f"<code>{esc(name)}</code> &middot; latest {esc(latest['version'])}"
-            f"<br><span>{esc(latest.get('description', ''))}</span></li>"
-        )
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(meta['name'])}</title>
-<style>
-:root{{color-scheme:light dark;font-family:system-ui,sans-serif}}
-body{{max-width:42rem;margin:3rem auto;padding:0 1rem;line-height:1.5}}
-a.btn{{display:inline-block;padding:.7rem 1.2rem;border-radius:.5rem;background:#1f6feb;color:#fff;text-decoration:none;font-weight:600}}
-code,input{{font-family:ui-monospace,monospace}}
-input{{width:100%;padding:.4rem;box-sizing:border-box}}
-li{{margin:.8rem 0}} span{{opacity:.75}}
-</style></head><body>
-<h1>{esc(meta['name'])}</h1>
-<p>{esc(meta.get('description', ''))}</p>
-<p><a class="btn" href="{esc(add_link)}">Add to VRChat Creator Companion</a></p>
-<p>Button not working? In VCC open <em>Settings &rarr; Packages &rarr; Add Repository</em> and paste:</p>
-<input readonly value="{esc(meta['url'])}" onclick="this.select()">
-<h2>Packages</h2>
-<ul>{''.join(rows) or '<li>No versions published yet.</li>'}</ul>
-<p><small>Unofficial mirror. Package contents are unchanged from upstream; see each package's license.</small></p>
-</body></html>
-"""
+        e = next(iter(pkg["versions"].values()))  # newest
+        author = e.get("author") or {}
+        pkgs.append({
+            "Name": name, "DisplayName": e.get("displayName") or name,
+            "Description": e.get("description", ""), "Version": e["version"],
+            "Type": e.get("type", "Package"), "ZipUrl": e.get("url", ""),
+            "Author": {"Name": author.get("name", ""), "Url": author.get("url", "")},
+            "Dependencies": [{"Name": k, "Version": v} for k, v in (e.get("vpmDependencies") or {}).items()],
+            "Keywords": e.get("keywords", []),
+            "License": e.get("license", ""), "LicensesUrl": e.get("licensesUrl", ""),
+        })
+    return {
+        "listingInfo": {
+            "Name": meta["name"], "Description": meta.get("description", ""), "Url": meta["url"],
+            "Author": {"Name": meta["author"]["name"], "Url": meta["author"].get("url", ""),
+                       "Email": meta["author"].get("email", "")},
+            "InfoLink": {"Url": info.get("url", ""), "Text": info.get("text", "")},
+            "BannerImage": banner or "", "BannerImageUrl": urllib.parse.urljoin(base, banner) if banner else "",
+        },
+        "packages": pkgs,
+    }
+
+
+def build_site(cfg: dict, listing: dict, out: Path, website: Path) -> None:
+    """Copy `website` to `out`, rendering index.html and app.js from their templates."""
+    ctx = template_context(cfg, listing)
+    shutil.copytree(website, out, dirs_exist_ok=True)
+    renderers = {"index.html": html.escape, "app.js": _js_escape}
+    for name, esc in renderers.items():
+        src = (website / name).read_text("utf-8")
+        text = render_template(src, ctx, esc)
+        if name == "index.html":
+            # the official template hardcodes its own listing URL in the package-info dialog
+            text = text.replace("https://vrchat-community.github.io/template-package-listing/index.json",
+                                html.escape(ctx["listingInfo"]["Url"]))
+            text = text.replace("<title>VCC Listing</title>", f"<title>{html.escape(cfg['listing']['name'])}</title>")
+        (out / name).write_text(text, "utf-8")
 
 
 def cmd_listing(cfg: dict, repo: str, out: Path) -> None:
@@ -276,7 +382,7 @@ def cmd_listing(cfg: dict, repo: str, out: Path) -> None:
     listing = render_listing(cfg, packages)
     out.mkdir(parents=True, exist_ok=True)
     (out / "index.json").write_text(json.dumps(listing, indent=2, ensure_ascii=False) + "\n", "utf-8")
-    (out / "index.html").write_text(render_page(cfg, listing), "utf-8")
+    build_site(cfg, listing, out, ROOT / "Website")
     (out / ".nojekyll").write_text("")
     n = sum(len(p["versions"]) for p in listing["packages"].values())
     log(f"wrote {out}/index.json with {len(listing['packages'])} package(s), {n} version(s)")
