@@ -132,5 +132,43 @@ class ListingTests(unittest.TestCase):
             self.assertTrue((Path(d) / "styles.css").is_file())
 
 
+
+class PassthroughTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = (bl.http_get, bl.api_get_all)
+
+    def tearDown(self):
+        bl.http_get, bl.api_get_all = self._orig
+
+    def test_github_repo_releases(self):
+        manifest = json.dumps({**MANIFEST, "name": "com.other.tool", "version": "0.1.0"}).encode()
+        rels = [
+            {"draft": False, "assets": [
+                {"name": "package.json", "browser_download_url": "https://x/package.json"},
+                {"name": "com.other.tool-0.1.0.unitypackage", "browser_download_url": "https://x/u"},
+                {"name": "com.other.tool-0.1.0.zip", "browser_download_url": "https://x/tool.zip"}]},
+            {"draft": False, "assets": [{"name": "notes.txt", "browser_download_url": "https://x/n"}]},
+            {"draft": True, "assets": [{"name": "package.json", "browser_download_url": "https://x/d"}]},
+        ]
+        bl.api_get_all = lambda path, **k: rels
+        bl.http_get = lambda url, accept="": manifest
+        out = bl.collect_github_repo("o/r")
+        self.assertEqual(list(out), ["com.other.tool"])
+        self.assertEqual(out["com.other.tool"]["0.1.0"]["url"], "https://x/tool.zip")
+
+    def test_zip_urls(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("package.json", json.dumps({**MANIFEST, "name": "com.vrchat.udonsharp", "version": "1.1.7"}))
+        data = buf.getvalue()
+        bl.http_get = lambda url, accept="": data
+        out = bl.collect_zip_urls("com.vrchat.udonsharp", ["https://x/a.zip"])
+        e = out["com.vrchat.udonsharp"]["1.1.7"]
+        self.assertEqual(e["url"], "https://x/a.zip")
+        self.assertEqual(e["zipSHA256"], hashlib.sha256(data).hexdigest())
+        with self.assertRaises(ValueError):
+            bl.collect_zip_urls("com.wrong.name", ["https://x/a.zip"])
+
+
 if __name__ == "__main__":
     unittest.main()

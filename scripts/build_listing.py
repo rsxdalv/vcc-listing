@@ -7,7 +7,8 @@ For every entry in sources.json:
      upstream package (signed .tgz asset if present, otherwise the tag's source
      tarball), repackage it as a zip with package.json at the zip root, and publish
      it as a release of *this* repository together with a `package.json` asset,
-  3. rebuild index.json + index.html from this repository's releases.
+  3. rebuild index.json + index.html from this repository's releases, plus any packages
+     listed as-is via `githubRepos` / `packages` (same shape as the official template).
 
 Only the standard library is used. Network access is only needed by `sync`;
 `listing` reads this repository's releases, `package` works on local files.
@@ -219,6 +220,54 @@ def collect_entries(cfg: dict, repo: str) -> dict[str, dict[str, dict]]:
     return packages
 
 
+def _clean_entry(entry: dict, url: str) -> dict:
+    entry = dict(entry)
+    entry["url"] = url
+    return entry
+
+
+def collect_github_repo(repo: str) -> dict[str, dict[str, dict]]:
+    """Packages published by another repo's releases (package.json + .zip assets), like the official template."""
+    out: dict[str, dict[str, dict]] = {}
+    for rel in api_get_all(f"/repos/{repo}/releases"):
+        if rel["draft"]:
+            continue
+        assets = {a["name"]: a for a in rel["assets"]}
+        manifest = assets.get("package.json")
+        zips = [a for n, a in assets.items() if n.endswith(".zip")]
+        if not manifest or not zips:
+            continue
+        entry = json.loads(http_get(manifest["browser_download_url"], "application/octet-stream"))
+        zip_asset = next((a for a in zips if a["name"].startswith(entry["name"])), zips[0])
+        out.setdefault(entry["name"], {})[entry["version"]] = _clean_entry(entry, zip_asset["browser_download_url"])
+    return out
+
+
+def collect_zip_urls(name: str, urls: list[str]) -> dict[str, dict[str, dict]]:
+    """Packages given as plain zip URLs: read package.json from inside each zip and hash it."""
+    out: dict[str, dict[str, dict]] = {}
+    for url in urls:
+        data = http_get(url, "application/octet-stream")
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            entry = json.loads(zf.read("package.json"))
+        if entry.get("name") != name:
+            raise ValueError(f"{url}: package.json name {entry.get('name')!r} != {name!r}")
+        entry["zipSHA256"] = hashlib.sha256(data).hexdigest()
+        out.setdefault(name, {})[entry["version"]] = _clean_entry(entry, url)
+    return out
+
+
+def collect_passthrough(cfg: dict) -> dict[str, dict[str, dict]]:
+    """Packages that are listed as-is (not mirrored): `githubRepos` and `packages` in sources.json."""
+    merged: dict[str, dict[str, dict]] = {}
+    found = [collect_github_repo(r) for r in cfg.get("githubRepos", [])]
+    found += [collect_zip_urls(p["name"], p["releases"]) for p in cfg.get("packages", [])]
+    for part in found:
+        for name, versions in part.items():
+            merged.setdefault(name, {}).update(versions)
+    return merged
+
+
 def render_listing(cfg: dict, packages: dict[str, dict[str, dict]]) -> dict:
     meta = cfg["listing"]
     out = {
@@ -379,6 +428,8 @@ def build_site(cfg: dict, listing: dict, out: Path, website: Path) -> None:
 
 def cmd_listing(cfg: dict, repo: str, out: Path) -> None:
     packages = collect_entries(cfg, repo)
+    for name, versions in collect_passthrough(cfg).items():
+        packages.setdefault(name, {}).update(versions)
     listing = render_listing(cfg, packages)
     out.mkdir(parents=True, exist_ok=True)
     (out / "index.json").write_text(json.dumps(listing, indent=2, ensure_ascii=False) + "\n", "utf-8")
